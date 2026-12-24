@@ -9754,12 +9754,18 @@ extension Browser: PageDownloadEvents {
                ParallelDownload.isEligible(download, response: response) {
                 let parallel = ParallelDownload(upgrading: download, response: http,
                                                 suggestedFilename: destination.lastPathComponent,
-                                                destination: destination, fromHost: host)
+                                                destination: destination, fromHost: host,
+                                                replacesExisting: replacesExisting,
+                                                persistsCheckpoint: windowPurpose != .privateOnly)
                 let parallelID = ObjectIdentifier(parallel)
                 DownloadDestinations.transfer(from: download.downloadID, to: parallel.downloadID)
                 if let pageInfo = downloadPages.removeValue(forKey: id) { downloadPages[parallelID] = pageInfo }
                 if let folderInfo = downloadFolders.removeValue(forKey: id) { downloadFolders[parallelID] = folderInfo }
                 if tidyDownloadFiles.remove(id) != nil { tidyDownloadFiles.insert(parallelID) }
+                // Replace the old engine object in `downloading` and transfer extension tracking.
+                downloading.removeAll { $0 === download }
+                downloading.append(parallel)
+                resumed(parallel, from: id)
                 // Detach and cancel the single-stream engine transfer cleanly.
                 download.downloadEvents = nil
                 completionHandler(nil)
@@ -9980,7 +9986,7 @@ extension Browser: PageDownloadEvents {
             let parallel = ParallelDownload(restoring: cp)
             let id = ObjectIdentifier(parallel)
             parallel.downloadEvents = self
-            downloadParts[id] = DownloadFile(destination: cp.destination, ownedStaging: cp.staging)
+            downloadParts[id] = DownloadFile(destination: cp.destination, ownedStaging: cp.staging, replacesExisting: cp.replacesExisting)
             downloadFiles[id] = cp.destination
             if let pageURL = cp.pageURL {
                 downloadPages[id] = (pageURL, "")

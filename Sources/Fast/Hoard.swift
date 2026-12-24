@@ -601,11 +601,11 @@ final class Hoard: ObservableObject {
         tell()
     }
 
-    /// Flushes checkpoints for all active/paused parallel downloads before app quit.
+    /// Flushes checkpoints for all persistent active/paused parallel downloads before app quit.
     func pauseAllParallelForQuit() -> Set<ObjectIdentifier> {
         var preserved: Set<ObjectIdentifier> = []
         for (id, download) in downloads {
-            guard let parallel = download as? ParallelDownload else { continue }
+            guard let parallel = download as? ParallelDownload, parallel.persistsCheckpoint else { continue }
             let elapsed = fetches.first(where: { $0.id == id })?.elapsed() ?? 0
             parallel.pauseDownload(activeElapsed: elapsed)
             preserved.insert(id)

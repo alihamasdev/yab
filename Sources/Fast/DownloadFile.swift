@@ -33,10 +33,10 @@ struct DownloadFile: Sendable {
         partial = showsPartial ? DownloadPartial(destination: destination, note: folder.appendingPathComponent(Self.noteName)) : nil
     }
 
-    /// Media assembly already has an owned temporary workspace.
-    init(destination: URL, ownedStaging: URL) {
+    /// Media assembly or restored parallel download already has an owned temporary workspace.
+    init(destination: URL, ownedStaging: URL, replacesExisting: Bool = false) {
         self.destination = destination
-        replacesExisting = false
+        self.replacesExisting = replacesExisting
         staging = ownedStaging
         partial = nil
     }
@@ -70,7 +70,14 @@ struct DownloadFile: Sendable {
 
     func discard() {
         activity.cancel()
-        partial?.remove()
+        if let partial {
+            partial.remove()
+        } else {
+            let note = staging.deletingLastPathComponent().appendingPathComponent(Self.noteName)
+            if let path = try? String(contentsOf: note, encoding: .utf8) {
+                DownloadPartial.removeLeftover(URL(fileURLWithPath: path))
+            }
+        }
         try? FileManager.default.removeItem(at: staging.deletingLastPathComponent())
     }
 

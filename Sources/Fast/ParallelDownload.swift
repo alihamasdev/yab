@@ -44,6 +44,43 @@ final class ParallelDownload: PageDownload {
         let headers: [String: String]
         let chunks: [SavedChunk]
         let activeElapsed: TimeInterval
+        let replacesExisting: Bool
+
+        init(url: URL, destination: URL, staging: URL, filename: String, fromHost: String,
+             pageURL: URL?, totalBytes: Int64, targetConnections: Int, ifRangeValidator: String?,
+             headers: [String: String], chunks: [SavedChunk], activeElapsed: TimeInterval,
+             replacesExisting: Bool = false) {
+            self.url = url
+            self.destination = destination
+            self.staging = staging
+            self.filename = filename
+            self.fromHost = fromHost
+            self.pageURL = pageURL
+            self.totalBytes = totalBytes
+            self.targetConnections = targetConnections
+            self.ifRangeValidator = ifRangeValidator
+            self.headers = headers
+            self.chunks = chunks
+            self.activeElapsed = activeElapsed
+            self.replacesExisting = replacesExisting
+        }
+
+        init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            url = try c.decode(URL.self, forKey: .url)
+            destination = try c.decode(URL.self, forKey: .destination)
+            staging = try c.decode(URL.self, forKey: .staging)
+            filename = try c.decode(String.self, forKey: .filename)
+            fromHost = try c.decode(String.self, forKey: .fromHost)
+            pageURL = try c.decodeIfPresent(URL.self, forKey: .pageURL)
+            totalBytes = try c.decode(Int64.self, forKey: .totalBytes)
+            targetConnections = try c.decode(Int.self, forKey: .targetConnections)
+            ifRangeValidator = try c.decodeIfPresent(String.self, forKey: .ifRangeValidator)
+            headers = try c.decode([String: String].self, forKey: .headers)
+            chunks = try c.decode([SavedChunk].self, forKey: .chunks)
+            activeElapsed = try c.decode(TimeInterval.self, forKey: .activeElapsed)
+            replacesExisting = try c.decodeIfPresent(Bool.self, forKey: .replacesExisting) ?? false
+        }
     }
 
     nonisolated static func loadCheckpoints(in root: URL) -> [Checkpoint] {
@@ -103,6 +140,8 @@ final class ParallelDownload: PageDownload {
     private(set) var downloadSegments: [DownloadSegment] = []
     /// Whether this parallel download is currently paused in-place.
     private(set) var isPaused: Bool = false
+    /// Whether this download may persist checkpoints across app quit (false for Private windows).
+    let persistsCheckpoint: Bool
     /// Called on MainActor when offline retries are exhausted or Mac sleeps.
     var onAutoPause: (@MainActor () -> Void)?
     /// Called on MainActor when Mac wakes and an auto-paused download resumes.
@@ -114,9 +153,11 @@ final class ParallelDownload: PageDownload {
     private let fromHost: String
     private var destinationURL: URL?
     private var stagingURL: URL?
+    private let replacesExisting: Bool
     private let totalBytes: Int64
     private let targetConnections: Int
     private var worker: Worker?
+    private var pendingStart: (staging: URL, headers: [String: String])?
     private var terminal = false
     private var canceled = false
     private var wasActiveBeforeSleep = false
@@ -125,13 +166,17 @@ final class ParallelDownload: PageDownload {
     private let startedAt = CFAbsoluteTimeGetCurrent()
     private var restoredCheckpoint: Checkpoint?
 
-    init(upgrading source: any PageDownload, response: HTTPURLResponse, suggestedFilename: String, destination: URL? = nil, fromHost: String = "") {
+    init(upgrading source: any PageDownload, response: HTTPURLResponse, suggestedFilename: String,
+         destination: URL? = nil, fromHost: String = "", replacesExisting: Bool = false,
+         persistsCheckpoint: Bool = true) {
         let resolvedURL = response.url ?? source.originalRequest?.url ?? URL(string: "about:blank")!
         self.url = resolvedURL
         self.response = response
         self.suggestedFilename = suggestedFilename
         self.fromHost = fromHost.isEmpty ? (resolvedURL.host() ?? "") : fromHost
         self.destinationURL = destination
+        self.replacesExisting = replacesExisting
+        self.persistsCheckpoint = persistsCheckpoint
         self.totalBytes = response.expectedContentLength
         self.targetConnections = Self.connectionCount(for: response.expectedContentLength)
         self.originalRequest = source.originalRequest ?? URLRequest(url: resolvedURL)
@@ -153,6 +198,8 @@ final class ParallelDownload: PageDownload {
         self.fromHost = checkpoint.fromHost
         self.destinationURL = checkpoint.destination
         self.stagingURL = checkpoint.staging
+        self.replacesExisting = checkpoint.replacesExisting
+        self.persistsCheckpoint = true
         self.totalBytes = checkpoint.totalBytes
         self.targetConnections = max(1, checkpoint.targetConnections)
         self.originalRequest = URLRequest(url: checkpoint.url)
@@ -182,6 +229,8 @@ final class ParallelDownload: PageDownload {
         self.suggestedFilename = old.suggestedFilename
         self.fromHost = old.fromHost
         self.destinationURL = old.destinationURL
+        self.replacesExisting = old.replacesExisting
+        self.persistsCheckpoint = old.persistsCheckpoint
         self.totalBytes = old.totalBytes
         self.targetConnections = old.targetConnections
         self.originalRequest = old.originalRequest
@@ -234,16 +283,26 @@ final class ParallelDownload: PageDownload {
             guard let self, !self.canceled, !self.terminal else { return }
             let headers = await self.buildHeaders()
             guard !self.canceled, !self.terminal else { return }
+            if self.isPaused {
+                self.pendingStart = (staging, headers)
+                return
+            }
             self.launchWorker(to: staging, headers: headers, checkpoint: nil)
         }
     }
 
     private func startFresh() {
-        guard worker == nil, !terminal, !canceled, let response else { return }
+        guard worker == nil, !terminal, !canceled else { return }
+        let freshResponse: URLResponse = response ?? URLResponse(
+            url: url,
+            mimeType: nil,
+            expectedContentLength: Int(totalBytes),
+            textEncodingName: nil
+        )
         Task { [weak self] in
             guard let self, !self.canceled, !self.terminal, let events = self.downloadEvents else { return }
             let file: URL? = await withCheckedContinuation { done in
-                events.download(self, decideDestinationUsing: response, suggestedFilename: self.suggestedFilename) {
+                events.download(self, decideDestinationUsing: freshResponse, suggestedFilename: self.suggestedFilename) {
                     done.resume(returning: $0)
                 }
             }
@@ -292,6 +351,8 @@ final class ParallelDownload: PageDownload {
             pageURL: pageURL,
             destination: destinationURL ?? staging,
             staging: staging,
+            replacesExisting: replacesExisting,
+            persistsCheckpoint: persistsCheckpoint,
             totalBytes: totalBytes,
             connections: targetConnections,
             headers: headers,
@@ -361,6 +422,9 @@ final class ParallelDownload: PageDownload {
         wasActiveBeforeSleep = false
         if let worker {
             worker.resume()
+        } else if let pending = pendingStart {
+            pendingStart = nil
+            launchWorker(to: pending.staging, headers: pending.headers, checkpoint: nil)
         } else if let cp = restoredCheckpoint {
             restoredCheckpoint = nil
             launchWorker(to: cp.staging, headers: cp.headers, checkpoint: cp)
@@ -452,6 +516,8 @@ private extension ParallelDownload {
         private let pageURL: URL?
         private let destination: URL
         private let staging: URL
+        private let replacesExisting: Bool
+        private let persistsCheckpoint: Bool
         private let totalBytes: Int64
         private let targetConnections: Int
         private let headers: [String: String]
@@ -485,6 +551,7 @@ private extension ParallelDownload {
         private var finished = false
         private var paused = false
         private var generation: Int = 0
+        private var probeAccepted = false
         private var fallbackSingleStream = false
         private var lastProgressReport: CFAbsoluteTime = 0
         private var lastCheckpointSave: CFAbsoluteTime = 0
@@ -492,7 +559,8 @@ private extension ParallelDownload {
         private var savedActiveElapsed: TimeInterval = 0
 
         init(url: URL, filename: String, fromHost: String, pageURL: URL?, destination: URL,
-             staging: URL, totalBytes: Int64, connections: Int, headers: [String: String],
+             staging: URL, replacesExisting: Bool, persistsCheckpoint: Bool,
+             totalBytes: Int64, connections: Int, headers: [String: String],
              checkpoint: Checkpoint?,
              onProgress: @escaping @Sendable (Int64, Int, [DownloadSegment]) -> Void,
              onAutoPause: @escaping @Sendable () -> Void,
@@ -503,6 +571,8 @@ private extension ParallelDownload {
             self.pageURL = pageURL
             self.destination = destination
             self.staging = staging
+            self.replacesExisting = replacesExisting
+            self.persistsCheckpoint = persistsCheckpoint
             self.totalBytes = totalBytes
             self.targetConnections = max(1, connections)
             self.maxConcurrency = max(1, connections)
@@ -518,6 +588,7 @@ private extension ParallelDownload {
                 self.allChunks = cp.chunks.map { Chunk(index: $0.index, start: $0.start, end: $0.end, written: $0.written) }
                 self.totalWritten = cp.chunks.reduce(Int64(0)) { $0 + $1.written }
                 self.paused = true
+                self.probeAccepted = true
                 let config = URLSessionConfiguration.ephemeral
                 config.httpMaximumConnectionsPerHost = max(targetConnections + 2, 16)
                 config.waitsForConnectivity = true
@@ -537,7 +608,7 @@ private extension ParallelDownload {
         }
 
         private func writeCheckpointLocked(activeElapsed: TimeInterval? = nil) {
-            guard !allChunks.isEmpty else { return }
+            guard persistsCheckpoint, !allChunks.isEmpty else { return }
             if let activeElapsed, activeElapsed > 0 { savedActiveElapsed = activeElapsed }
             let cp = Checkpoint(
                 url: url,
@@ -551,7 +622,8 @@ private extension ParallelDownload {
                 ifRangeValidator: ifRangeValidator,
                 headers: headers,
                 chunks: allChunks.map { SavedChunk(index: $0.index, start: $0.start, end: $0.end, written: $0.written) },
-                activeElapsed: savedActiveElapsed
+                activeElapsed: savedActiveElapsed,
+                replacesExisting: replacesExisting
             )
             let cpURL = staging.deletingLastPathComponent().appendingPathComponent(ParallelDownload.checkpointFilename)
             if let data = try? JSONEncoder().encode(cp) {
@@ -670,7 +742,10 @@ private extension ParallelDownload {
             fd = opened
             paused = false
             generation += 1
-            if resetAll || isFallback {
+            // Without an ETag/Last-Modified validator, restart from byte 0 on resume
+            // rather than risking mixing two file versions of the same size.
+            let mustReset = resetAll || isFallback || ifRangeValidator == nil
+            if mustReset {
                 totalWritten = 0
                 for i in allChunks.indices {
                     allChunks[i].written = 0
@@ -681,6 +756,18 @@ private extension ParallelDownload {
                     allChunks[i].retries = 0
                 }
             }
+            if isFallback {
+                pendingIndices.removeAll()
+                let used = usedConnections
+                lock.unlock()
+                ParallelDownload.log.notice("Resuming single-stream fallback for \(self.filename, privacy: .public)")
+                if allChunks.allSatisfy(\.completed) {
+                    finish(.success(used))
+                } else {
+                    launchChunk(index: 0, rangeHeader: false)
+                }
+                return
+            }
             pendingIndices = allChunks.indices.filter { !allChunks[$0].completed }
             let allDone = pendingIndices.isEmpty
             let used = usedConnections
@@ -689,8 +776,6 @@ private extension ParallelDownload {
             ParallelDownload.log.notice("Resuming \(self.filename, privacy: .public) (\(self.pendingIndices.count) incomplete chunks)")
             if allDone {
                 finish(.success(used))
-            } else if isFallback {
-                launchChunk(index: 0, rangeHeader: false)
             } else {
                 pumpPendingChunks()
             }
@@ -742,7 +827,7 @@ private extension ParallelDownload {
             var toLaunch: [Int] = []
             var gen = 0
             lock.lock()
-            guard !finished, !paused else { lock.unlock(); return }
+            guard !finished, !paused, probeAccepted || fallbackSingleStream else { lock.unlock(); return }
             let inFlight = tasks.count + scheduledLaunchCount
             if pendingIndices.isEmpty, !fallbackSingleStream, inFlight < maxConcurrency {
                 stealWorkLocked()
@@ -870,6 +955,10 @@ private extension ParallelDownload {
                       chunkIndex < self.allChunks.count, !self.allChunks[chunkIndex].completed else {
                     self.lock.unlock()
                     return
+                }
+                if self.fallbackSingleStream {
+                    self.allChunks[chunkIndex].written = 0
+                    self.totalWritten = 0
                 }
                 if !self.pendingIndices.contains(chunkIndex) {
                     self.pendingIndices.insert(chunkIndex, at: 0)
@@ -1044,6 +1133,11 @@ private extension ParallelDownload {
                     finish(.failure(DownloadRequest.failure(http) ?? URLError(.badServerResponse)))
                     return
                 }
+                if http.expectedContentLength > 0, http.expectedContentLength != totalBytes {
+                    completionHandler(.cancel)
+                    finish(.failure(URLError(.badServerResponse)))
+                    return
+                }
                 completionHandler(.allow)
                 return
             }
@@ -1063,6 +1157,7 @@ private extension ParallelDownload {
                     let validator = http.value(forHTTPHeaderField: "ETag") ?? http.value(forHTTPHeaderField: "Last-Modified")
                     lock.lock()
                     if ifRangeValidator == nil { ifRangeValidator = validator }
+                    probeAccepted = true
                     activeResponseReceived.insert(dataTask.taskIdentifier)
                     lock.unlock()
                     completionHandler(.allow)
@@ -1103,12 +1198,12 @@ private extension ParallelDownload {
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
             guard !data.isEmpty else { return }
             ioLock.lock()
-            defer { ioLock.unlock() }
 
             lock.lock()
             guard !finished, !paused, fd >= 0, let chunkIndex = taskToChunkIndex[dataTask.taskIdentifier],
                   chunkIndex < allChunks.count else {
                 lock.unlock()
+                ioLock.unlock()
                 return
             }
             let chunk = allChunks[chunkIndex]
@@ -1119,6 +1214,7 @@ private extension ParallelDownload {
 
             // If work-stealing shrank this chunk's `end` and we already reached it, cancel the extra tail.
             guard maxAllowed > 0 else {
+                ioLock.unlock()
                 dataTask.cancel()
                 return
             }
@@ -1141,6 +1237,7 @@ private extension ParallelDownload {
                 }
                 return nil
             }
+            ioLock.unlock()
 
             if let writeError {
                 lock.lock()
