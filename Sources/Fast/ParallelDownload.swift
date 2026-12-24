@@ -827,7 +827,18 @@ private extension ParallelDownload {
             var toLaunch: [Int] = []
             var gen = 0
             lock.lock()
-            guard !finished, !paused, probeAccepted || fallbackSingleStream else { lock.unlock(); return }
+            guard !finished, !paused else { lock.unlock(); return }
+            if !probeAccepted && !fallbackSingleStream {
+                if let zeroPos = pendingIndices.firstIndex(of: 0), tasks.isEmpty, scheduledLaunchCount == 0 {
+                    pendingIndices.remove(at: zeroPos)
+                    gen = generation
+                    lock.unlock()
+                    launchChunk(index: 0, rangeHeader: true, expectedGeneration: gen)
+                    return
+                }
+                lock.unlock()
+                return
+            }
             let inFlight = tasks.count + scheduledLaunchCount
             if pendingIndices.isEmpty, !fallbackSingleStream, inFlight < maxConcurrency {
                 stealWorkLocked()
@@ -1210,6 +1221,7 @@ private extension ParallelDownload {
             let writeFD = fd
             let offset = chunk.start + chunk.written
             let maxAllowed = chunk.remaining
+            let gen = generation
             lock.unlock()
 
             // If work-stealing shrank this chunk's `end` and we already reached it, cancel the extra tail.
@@ -1237,9 +1249,9 @@ private extension ParallelDownload {
                 }
                 return nil
             }
-            ioLock.unlock()
 
             if let writeError {
+                ioLock.unlock()
                 lock.lock()
                 let isPausedNow = paused
                 lock.unlock()
@@ -1248,7 +1260,13 @@ private extension ParallelDownload {
             }
 
             lock.lock()
-            guard !finished, !paused, chunkIndex < allChunks.count else { lock.unlock(); return }
+            guard !finished, !paused, generation == gen,
+                  taskToChunkIndex[dataTask.taskIdentifier] == chunkIndex,
+                  chunkIndex < allChunks.count else {
+                lock.unlock()
+                ioLock.unlock()
+                return
+            }
             allChunks[chunkIndex].written += bytesToWrite
             allChunks[chunkIndex].retries = 0
             totalWritten += bytesToWrite
@@ -1264,6 +1282,7 @@ private extension ParallelDownload {
             }
             let chunkCompleted = allChunks[chunkIndex].completed
             lock.unlock()
+            ioLock.unlock()
 
             if shouldReport {
                 onProgress(min(written, totalBytes), active, segments)
