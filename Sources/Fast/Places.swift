@@ -1505,18 +1505,24 @@ extension Browser {
 
     private func fetchActions(_ fetch: Hoard.Fetch) -> [FieldAction] {
         var out: [FieldAction] = []
-        if fetch.failed {
-            out.append(FieldAction(id: "retry", title: fetch.paused ? "Resume" : "Try Again", symbol: fetch.paused ? "arrow.clockwise" : "yab.reload") { self.hoard.retry(fetch) })
+        if fetch.paused {
+            out.append(FieldAction(id: "resume", title: "Resume Download", symbol: "play.fill") { self.hoard.resume(fetch) })
+        } else if fetch.failed {
+            out.append(FieldAction(id: "retry", title: "Try Again", symbol: "yab.reload") { self.hoard.retry(fetch) })
+        } else {
+            out.append(FieldAction(id: "pause", title: "Pause Download", symbol: "pause.fill") {
+                Task { await self.hoard.pause(fetch) }
+            })
         }
+        out.append(FieldAction(id: "delete", title: fetch.failed && !fetch.paused ? "Remove from List" : "Cancel Download", keys: Keymap.shared.text(.fieldDelete), symbol: "xmark", featured: true, group: 3) {
+            if fetch.failed && !fetch.paused { self.hoard.dismiss(fetch) } else { self.hoard.cancel(fetch) }
+        })
         if let page = downloadPages[fetch.id]?.url {
             out.append(FieldAction(id: "page", title: "Return to Page", keys: Keymap.shared.text(.fieldPage), symbol: "yab.page.left", group: 1, image: ActionIcons.site(page)) {
                 self.close()
                 self.open(page, foreground: true)
             })
         }
-        out.append(FieldAction(id: "delete", title: fetch.failed ? "Remove from List" : "Cancel Download", keys: Keymap.shared.text(.fieldDelete), symbol: "xmark", group: 3) {
-            if fetch.failed { self.hoard.dismiss(fetch) } else { self.hoard.cancel(fetch) }
-        })
         out.append(contentsOf: downloadsKit())
         return out
     }

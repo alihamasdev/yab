@@ -230,8 +230,9 @@ struct PlaceView: View {
         }
         .transaction { $0.animation = nil }
         .overlay(alignment: .bottom) {
-            if case .fetch(let fetch) = item.what, !fetch.paused, !fetch.failed {
+            if case .fetch(let fetch) = item.what, !fetch.failed || fetch.paused {
                 HoardSegmentBar(meter: browser.hoard.meter, fetch: fetch, height: 3, rounded: false)
+                    .opacity(fetch.paused ? 0.4 : 1)
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: Radius.surface, style: .continuous))
@@ -501,8 +502,9 @@ struct PlacePreview: View {
                 }
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(Palette.muted)
-                if !fetch.paused && !fetch.failed {
+                if !fetch.failed || fetch.paused {
                     HoardSegmentBar(meter: browser.hoard.meter, fetch: fetch, height: 6)
+                        .opacity(fetch.paused ? 0.4 : 1)
                         .padding(.horizontal, 12)
                         .padding(.top, 4)
                 }
