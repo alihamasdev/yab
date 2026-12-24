@@ -769,6 +769,10 @@ final class Preferences: ObservableObject, Relaying {
         willSet { relay.send(\.uploadsInFinder, newValue) }
         didSet { store.set(uploadsInFinder, forKey: "uploads.finder") }
     }
+    var parallelDownloads: Bool {
+        willSet { relay.send(\.parallelDownloads, newValue) }
+        didSet { store.set(parallelDownloads, forKey: "downloads.parallel") }
+    }
     /// Offer to keep a password the first time a site sees it.
     var savesPasswords: Bool {
         willSet { relay.send(\.savesPasswords, newValue) }
@@ -1221,6 +1225,7 @@ final class Preferences: ObservableObject, Relaying {
                 ?? FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
         asksWhereToSave = store.bool(forKey: "downloads.ask")
         uploadsInFinder = store.bool(forKey: "uploads.finder")
+        parallelDownloads = store.object(forKey: "downloads.parallel") as? Bool ?? true
         savesPasswords = store.object(forKey: "passwords.save") as? Bool ?? true
         fillsPasswords = store.object(forKey: "passwords.fill") as? Bool ?? true
         usesYabPasswords = store.object(forKey: "passwords.yab") as? Bool ?? true

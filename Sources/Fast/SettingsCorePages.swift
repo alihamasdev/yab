@@ -85,6 +85,7 @@ struct GeneralPage: View {
             .settingsAnchor("save-to")
             SettingsSwitch("Ask where to save each file", isOn: $prefs.asksWhereToSave).settingsAnchor("ask-where")
             SettingsSwitch("Choose files to upload in Finder", isOn: $prefs.uploadsInFinder).settingsAnchor("upload-finder")
+            SettingsSwitch("Enable parallel downloading", isOn: $prefs.parallelDownloads).settingsAnchor("parallel-downloads")
         }
         GeneralSteps(browser: browser, bringing: bringing, model: model, isDefault: isDefault, makeDefault: makeDefault)
         BringInFoot(bringing: bringing, model: model)

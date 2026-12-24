@@ -55,6 +55,8 @@ final class Hoard: ObservableObject {
         var fraction: Double?
         var got: Int64 = 0
         var total: Int64 = 0
+        var parallel: Int = 1
+        var segments: [DownloadSegment] = []
     }
 
     /// The numbers, ten times a second. Only the open list watches `steps`;
@@ -344,7 +346,10 @@ final class Hoard: ObservableObject {
     }
 
     private func moved(_ id: ObjectIdentifier, _ step: Step) {
-        guard downloads[id] != nil else { return }
+        guard let download = downloads[id] else { return }
+        var step = step
+        step.parallel = download.parallelConnections
+        step.segments = download.downloadSegments
         heard[id] = step
         guard !telling else { return }
         telling = true
@@ -395,9 +400,23 @@ final class Hoard: ObservableObject {
         DockProgress.shared.report(ObjectIdentifier(self), [])
     }
 
+    /// Elapsed seconds for downloads completed in this session, keyed by filename.
+    @Published private(set) var durations: [String: TimeInterval] = [:]
+
+    static func durationText(_ seconds: TimeInterval) -> String {
+        if seconds < 60 { return String(format: "%.1fs", seconds) }
+        let mins = Int(seconds) / 60
+        let secs = Int(seconds) % 60
+        return "\(mins)m \(secs)s"
+    }
+
     func finish(_ download: any PageDownload) {
         let id = ObjectIdentifier(download)
-        let name = fetches.first { $0.id == id }?.name ?? arriving[id]?.name
+        let fetch = fetches.first { $0.id == id } ?? arriving[id]
+        let name = fetch?.name
+        if let fetch {
+            durations[fetch.name] = Date().timeIntervalSince(fetch.started)
+        }
         forget(id)
         fetches.removeAll { $0.id == id }
         tell()
@@ -1108,6 +1127,7 @@ struct HoardFetchIcon: View {
     @ObservedObject var meter: Hoard.Meter
     let fetch: Hoard.Fetch
     var side: CGFloat = 20
+    var showBar: Bool = true
 
     var body: some View {
         Image(nsImage: HoardList.icon(named: fetch.name))
@@ -1115,7 +1135,7 @@ struct HoardFetchIcon: View {
             .frame(width: side, height: side)
             .opacity(fetch.failed ? 0.45 : 1)
             .overlay(alignment: .bottom) {
-                if !fetch.failed {
+                if showBar && !fetch.failed {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             // Ink, not a hairline: it has to read on a chosen row's wash too.
@@ -1164,6 +1184,44 @@ struct HoardFetchWords: View {
 
     var body: some View {
         Text(HoardList.said(fetch, step: meter.steps[fetch.id] ?? Hoard.Step()))
+    }
+}
+
+/// Single continuous progress bar that renders parallel segments (or a single bar) in `Palette.ink` (white in dark mode).
+struct HoardSegmentBar: View {
+    @ObservedObject var meter: Hoard.Meter
+    let fetch: Hoard.Fetch
+    var height: CGFloat = 6
+    var rounded: Bool = true
+
+    var body: some View {
+        let step = meter.steps[fetch.id] ?? Hoard.Step()
+        GeometryReader { geo in
+            let w = geo.size.width
+            ZStack(alignment: .leading) {
+                Rectangle().fill(Palette.ink.opacity(0.14))
+                if step.segments.count > 1 {
+                    ForEach(Array(step.segments.enumerated()), id: \.offset) { _, seg in
+                        let x = CGFloat(seg.start) * w
+                        let filledWidth = max(0, CGFloat(seg.filled - seg.start) * w)
+                        if filledWidth > 0 {
+                            Capsule()
+                                .fill(Palette.ink)
+                                .frame(width: filledWidth, height: geo.size.height)
+                                .offset(x: x)
+                        }
+                    }
+                } else if step.fraction == nil, step.got > 0 {
+                    HoardUnsized(width: w)
+                } else {
+                    Capsule()
+                        .fill(Palette.ink)
+                        .frame(width: w * (step.fraction ?? 0), height: geo.size.height)
+                }
+            }
+            .clipShape(rounded ? AnyShape(Capsule()) : AnyShape(Rectangle()))
+        }
+        .frame(height: height)
     }
 }
 
@@ -2490,9 +2548,14 @@ struct HoardList: View {
             abs(keep.date.timeIntervalSinceNow) < 10 ? "just now" : When.said(keep.date)
         }
 
+        private var detailLine: String {
+            let took = hoard.durations[keep.name].map { " · \(Hoard.durationText($0))" } ?? ""
+            return keep.from.isEmpty ? "\(when)\(took)" : "\(IDN.shown(keep.from))\(took) · \(when)"
+        }
+
         var body: some View {
             let there = keep.stillThere
-            Line(title: keep.name, detail: there ? (keep.from.isEmpty ? when : "\(IDN.shown(keep.from)) · \(when)") : "Moved or deleted") {
+            Line(title: keep.name, detail: there ? detailLine : "Moved or deleted") {
                 Thumb(keep: keep, side: 20)
                     .opacity(there ? 1 : 0.4)
                     .opacity(first && hoard.carrying ? 0 : 1)
@@ -2582,6 +2645,10 @@ struct HoardList: View {
             return "\(bytes.string(fromByteCount: step.got)) · \(bytes.string(fromByteCount: Int64(Double(step.got) / elapsed)))/s"
         }
         var line = "\(bytes.string(fromByteCount: step.got)) of \(bytes.string(fromByteCount: step.total))"
+        let elapsed = Date().timeIntervalSince(fetch.started)
+        if elapsed >= 1, step.got > 0 {
+            line += " · \(bytes.string(fromByteCount: Int64(Double(step.got) / elapsed)))/s"
+        }
         if let fraction = step.fraction, fraction > 0.05, fraction < 1 {
             let left = Date().timeIntervalSince(fetch.started) * (1 - fraction) / fraction
             line += left < 60 ? " · \(max(1, Int(left))) s" : " · \(Int(left / 60)) min"

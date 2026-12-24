@@ -229,6 +229,12 @@ struct PlaceView: View {
             }
         }
         .transaction { $0.animation = nil }
+        .overlay(alignment: .bottom) {
+            if case .fetch(let fetch) = item.what, !fetch.paused, !fetch.failed {
+                HoardSegmentBar(meter: browser.hoard.meter, fetch: fetch, height: 3, rounded: false)
+            }
+        }
+        .clipShape(RoundedRectangle(cornerRadius: Radius.surface, style: .continuous))
     }
 
     /// The words searched for, lit where History found them.
@@ -271,7 +277,7 @@ struct PlaceTileView: View {
         case .symbol(let name):
             FieldMark(symbol: name)
         case .fetch(let fetch):
-            HoardFetchIcon(meter: meter, fetch: fetch)
+            HoardFetchIcon(meter: meter, fetch: fetch, showBar: false)
                 .frame(width: Omnibox.tile, height: Omnibox.tile)
         case .pay(let brand):
             PayMark(kind: brand, height: 15)
@@ -484,8 +490,8 @@ struct PlacePreview: View {
             .frame(maxWidth: .infinity)
         case .fetch(let fetch):
             VStack(spacing: 8) {
-                HoardFetchIcon(meter: browser.hoard.meter, fetch: fetch, side: 64)
-                    .frame(width: 64, height: 76)
+                HoardFetchIcon(meter: browser.hoard.meter, fetch: fetch, side: 64, showBar: false)
+                    .frame(width: 64, height: 64)
                 Text(fetch.name)
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(Palette.ink)
@@ -495,6 +501,11 @@ struct PlacePreview: View {
                 }
                 .font(.system(size: 12).monospacedDigit())
                 .foregroundStyle(Palette.muted)
+                if !fetch.paused && !fetch.failed {
+                    HoardSegmentBar(meter: browser.hoard.meter, fetch: fetch, height: 6)
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                }
             }
             .frame(maxWidth: .infinity)
         case .login(let entry):
@@ -841,6 +852,9 @@ struct PlacePreview: View {
                 out.append(Fact("Where", (keep.url.deletingLastPathComponent().path as NSString).abbreviatingWithTildeInPath, copy: .text(keep.path)))
             }
             out.append(Fact("Downloaded", PlacePreview.when(keep.date)))
+            if let seconds = browser.hoard.durations[keep.name] {
+                out.append(Fact("Took", Hoard.durationText(seconds)))
+            }
             return out
         case .shelf(let one):
             var out: [Fact] = []

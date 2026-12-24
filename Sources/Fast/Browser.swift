@@ -9749,6 +9749,29 @@ extension Browser: PageDownloadEvents {
             // An agent's file goes into its task's folder, not one anyone watches.
             let part = try DownloadFile(destination: destination, root: Self.downloadPartsFolder, showsPartial: agent == nil,
                                         replacesExisting: replacesExisting)
+            if agent == nil, prefs.parallelDownloads, let http = response as? HTTPURLResponse,
+               ParallelDownload.isEligible(download, response: response) {
+                let parallel = ParallelDownload(upgrading: download, response: http,
+                                                suggestedFilename: destination.lastPathComponent)
+                let parallelID = ObjectIdentifier(parallel)
+                DownloadDestinations.transfer(from: download.downloadID, to: parallel.downloadID)
+                if let pageInfo = downloadPages.removeValue(forKey: id) { downloadPages[parallelID] = pageInfo }
+                if let folderInfo = downloadFolders.removeValue(forKey: id) { downloadFolders[parallelID] = folderInfo }
+                if tidyDownloadFiles.remove(id) != nil { tidyDownloadFiles.insert(parallelID) }
+                // Detach and cancel the single-stream engine transfer cleanly.
+                download.downloadEvents = nil
+                completionHandler(nil)
+                parallel.downloadEvents = self
+                downloadParts[parallelID] = part
+                downloadFiles[parallelID] = destination
+                hoard.begin(parallel, name: destination.lastPathComponent, from: host)
+                if let partial = part.partial {
+                    partial.follow(parallel.progress)
+                    DispatchQueue.global(qos: .userInitiated).async { partial.place() }
+                }
+                parallel.start(to: part.staging)
+                return
+            }
             downloadParts[id] = part
             downloadFiles[id] = destination
             download.webKitNamed(file: destination, response: response)

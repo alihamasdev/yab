@@ -492,6 +492,8 @@ struct SettingsItem: Identifiable, Hashable {
                      words: "downloads prompt choose location every file"),
         SettingsItem(id: "upload-finder", page: .general, title: "Choose files to upload in Finder",
                      words: "upload attach file picker open panel finder recent system dialog"),
+        SettingsItem(id: "parallel-downloads", page: .general, title: "Enable parallel downloading",
+                     words: "downloads parallel faster multi connection chunks"),
 
         // Sync, while it is on
         SettingsItem(id: "sync-devices", page: .sync, title: "Add a Device",

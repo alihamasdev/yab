@@ -288,12 +288,21 @@ extension PageEvents {
 /// A local proxy for a download. A remote engine mirrors the request,
 /// origin and Progress here and routes control/events by id. No native
 /// engine download or delegate type is part of the consumer contract.
+/// Normalized [0...1] progress of one parallel download segment, for UI visualization.
+struct DownloadSegment: Equatable, Sendable {
+    let start: Double
+    let end: Double
+    let filled: Double
+}
+
 @MainActor
 protocol PageDownload: AnyObject {
     var downloadID: UUID { get }
     var originalRequest: URLRequest? { get }
     var isUserInitiated: Bool { get }
     var isExtensionDownload: Bool { get }
+    var parallelConnections: Int { get }
+    var downloadSegments: [DownloadSegment] { get }
     var progress: Progress { get }
     var page: (any PageHandle)? { get }
     /// Native origin surface, including a separate extension surface that
@@ -312,6 +321,8 @@ protocol PageDownload: AnyObject {
 
 extension PageDownload {
     var isExtensionDownload: Bool { false }
+    var parallelConnections: Int { 1 }
+    var downloadSegments: [DownloadSegment] { [] }
     func didPublish(to file: URL) async throws {}
 }
 
