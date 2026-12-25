@@ -118,7 +118,7 @@ extension PageHandle {
 /// download ownership, destination, progress, cancel and retry use the seam;
 /// these hooks alone remain specific to that extension implementation.
 extension PageDownload {
-    var webKitDownload: WKDownload? { self as? WKDownload }
+    var webKitDownload: WKDownload? { (self as? WKDownload) ?? (self as? ParallelDownload)?.upgradedWebKitDownload }
     var webKitByExtension: Bool { webKitDownload.map(ExtensionDownloads.byExtension) == true }
     func webKitCreated() { if let webKitDownload { ExtensionDownloads.created(webKitDownload) } }
     func webKitNamed(file: URL, response: URLResponse) {

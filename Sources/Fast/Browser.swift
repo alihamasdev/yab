@@ -9772,6 +9772,7 @@ extension Browser: PageDownloadEvents {
                 parallel.downloadEvents = self
                 downloadParts[parallelID] = part
                 downloadFiles[parallelID] = destination
+                parallel.webKitNamed(file: destination, response: response)
                 hoard.begin(parallel, name: destination.lastPathComponent, from: host)
                 if let partial = part.partial {
                     partial.follow(parallel.progress)

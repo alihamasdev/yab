@@ -4,17 +4,16 @@ import Foundation
 import os
 import WebKit
 
-/// Multi-connection segmented HTTP downloader that works identically for
-/// both WebKit and Chromium tabs.
+/// Multi-connection segmented HTTP downloader for WebKit tabs.
 ///
 /// Integrity guarantees:
 /// - Captures `ETag` (or `Last-Modified`) from Chunk 0 and sends `If-Range`
 ///   on every subsequent chunk so a file modified mid-download is caught.
 /// - Verifies `Content-Range` matches the exact requested byte range.
 /// - Verifies every chunk writes strictly `end - start + 1` bytes to its
-///   disjoint offset via `pwrite` before publishing.
+///   disjoint 4 KiB-aligned offset via `pwrite` before publishing.
 /// - Adapts concurrency down (`6 -> 4 -> 2 -> 1`) on `429`/`503` rate limits
-///   instead of immediately aborting or dropping to 1x.
+///   and remembers per-host limits for subsequent downloads.
 @MainActor
 final class ParallelDownload: PageDownload {
     nonisolated private static let log = Logger(subsystem: "yab", category: "ParallelDownload")
@@ -142,6 +141,8 @@ final class ParallelDownload: PageDownload {
     private(set) var isPaused: Bool = false
     /// Whether this download may persist checkpoints across app quit (false for Private windows).
     let persistsCheckpoint: Bool
+    /// Original WebKit download handle preserved so extension download trackers receive finish/fail events.
+    let upgradedWebKitDownload: WKDownload?
     /// Called on MainActor when offline retries are exhausted or Mac sleeps.
     var onAutoPause: (@MainActor () -> Void)?
     /// Called on MainActor when Mac wakes and an auto-paused download resumes.
@@ -177,6 +178,7 @@ final class ParallelDownload: PageDownload {
         self.destinationURL = destination
         self.replacesExisting = replacesExisting
         self.persistsCheckpoint = persistsCheckpoint
+        self.upgradedWebKitDownload = source.webKitDownload
         self.totalBytes = response.expectedContentLength
         self.targetConnections = Self.connectionCount(for: response.expectedContentLength)
         self.originalRequest = source.originalRequest ?? URLRequest(url: resolvedURL)
@@ -200,6 +202,7 @@ final class ParallelDownload: PageDownload {
         self.stagingURL = checkpoint.staging
         self.replacesExisting = checkpoint.replacesExisting
         self.persistsCheckpoint = true
+        self.upgradedWebKitDownload = nil
         self.totalBytes = checkpoint.totalBytes
         self.targetConnections = max(1, checkpoint.targetConnections)
         self.originalRequest = URLRequest(url: checkpoint.url)
@@ -231,6 +234,7 @@ final class ParallelDownload: PageDownload {
         self.destinationURL = old.destinationURL
         self.replacesExisting = old.replacesExisting
         self.persistsCheckpoint = old.persistsCheckpoint
+        self.upgradedWebKitDownload = old.upgradedWebKitDownload
         self.totalBytes = old.totalBytes
         self.targetConnections = old.targetConnections
         self.originalRequest = old.originalRequest
@@ -448,9 +452,38 @@ final class ParallelDownload: PageDownload {
     }
 }
 
-// MARK: - Global Connection Pool
+// MARK: - Global Connection Pool & Per-Host Learned Limits
 
 private extension ParallelDownload {
+    final class HostLimits: @unchecked Sendable {
+        static let shared = HostLimits()
+        private static let ttl: CFAbsoluteTime = 600 // 10 minutes
+
+        private let lock = NSLock()
+        private var limits: [String: (limit: Int, expiresAt: CFAbsoluteTime)] = [:]
+
+        func limit(for host: String) -> Int? {
+            guard !host.isEmpty else { return nil }
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = limits[host] else { return nil }
+            if now >= entry.expiresAt {
+                limits.removeValue(forKey: host)
+                return nil
+            }
+            return entry.limit
+        }
+
+        func record(host: String, limit: Int) {
+            guard !host.isEmpty else { return }
+            let now = CFAbsoluteTimeGetCurrent()
+            lock.lock()
+            limits[host] = (max(1, limit), now + Self.ttl)
+            lock.unlock()
+        }
+    }
+
     final class ConnectionPool: @unchecked Sendable {
         static let shared = ConnectionPool()
         private static let maxGlobalConnections = 12
@@ -496,7 +529,9 @@ private extension ParallelDownload {
 
 private extension ParallelDownload {
     final class Worker: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private static let splitAlign: Int64 = 4096
         private static let minStealRemainingBytes: Int64 = 2 * 1024 * 1024
+        private static let minRaceRemainingBytes: Int64 = 64 * 1024
         private static let maxChunkRetries = 8
 
         private struct Chunk {
@@ -505,6 +540,7 @@ private extension ParallelDownload {
             var end: Int64 // inclusive; may shrink when work-stealing splits the tail
             var written: Int64 = 0
             var retries: Int = 0
+            var wasTrimmed: Bool = false
             var expectedLength: Int64 { end - start + 1 }
             var remaining: Int64 { max(0, expectedLength - written) }
             var completed: Bool { written >= expectedLength }
@@ -540,9 +576,10 @@ private extension ParallelDownload {
         private var pendingIndices: [Int] = []
         private var taskToChunkIndex: [Int: Int] = [:]
         private var taskRequestedRange: [Int: (start: Int64, end: Int64)] = [:]
+        private var taskCursor: [Int: Int64] = [:]
+        private var taskIsRacer: Set<Int> = []
         private var activeResponseReceived: Set<Int> = []
         private var tasks: [Int: URLSessionDataTask] = [:]
-        private var scheduledLaunchCount: Int = 0
         private var heldPoolSlots: Int = 0
         private var ifRangeValidator: String?
         private var maxConcurrency: Int
@@ -574,8 +611,9 @@ private extension ParallelDownload {
             self.replacesExisting = replacesExisting
             self.persistsCheckpoint = persistsCheckpoint
             self.totalBytes = totalBytes
-            self.targetConnections = max(1, connections)
-            self.maxConcurrency = max(1, connections)
+            let hostCap = HostLimits.shared.limit(for: url.host()?.lowercased() ?? "")
+            self.targetConnections = max(1, min(connections, hostCap ?? connections))
+            self.maxConcurrency = self.targetConnections
             self.headers = headers
             self.onProgress = onProgress
             self.onAutoPause = onAutoPause
@@ -654,11 +692,12 @@ private extension ParallelDownload {
 
             let session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
 
-            let chunkSize = totalBytes / Int64(targetConnections)
+            let alignedChunk = max(Self.splitAlign, (totalBytes / Int64(targetConnections)) & ~(Self.splitAlign - 1))
             var built: [Chunk] = []
             for i in 0..<targetConnections {
-                let start = Int64(i) * chunkSize
-                let end = (i == targetConnections - 1) ? (totalBytes - 1) : (start + chunkSize - 1)
+                let start = Int64(i) * alignedChunk
+                guard start < totalBytes else { break }
+                let end = (i == targetConnections - 1) ? (totalBytes - 1) : min(totalBytes - 1, start + alignedChunk - 1)
                 built.append(Chunk(index: i, start: start, end: end))
             }
 
@@ -666,7 +705,7 @@ private extension ParallelDownload {
             self.fd = opened
             self.session = session
             self.allChunks = built
-            self.pendingIndices = Array(1..<targetConnections)
+            self.pendingIndices = built.count > 1 ? Array(1..<built.count) : []
             lock.unlock()
 
             // Probe with Chunk 0 first; fan out remaining chunks once 206 arrives.
@@ -689,9 +728,10 @@ private extension ParallelDownload {
             tasks.removeAll()
             taskToChunkIndex.removeAll()
             taskRequestedRange.removeAll()
+            taskCursor.removeAll()
+            taskIsRacer.removeAll()
             activeResponseReceived.removeAll()
             pendingIndices.removeAll()
-            scheduledLaunchCount = 0
             let writtenNow = totalWritten
             writeCheckpointLocked(activeElapsed: activeElapsed)
             lock.unlock()
@@ -785,10 +825,9 @@ private extension ParallelDownload {
             finish(.failure(URLError(.cancelled)))
         }
 
-        private func launchChunk(index: Int, rangeHeader: Bool, expectedGeneration: Int? = nil, fromScheduled: Bool = false) {
+        private func launchChunk(index: Int, rangeHeader: Bool, expectedGeneration: Int? = nil, isRacer: Bool = false) {
             lock.lock()
             if let expectedGeneration, expectedGeneration != generation { lock.unlock(); return }
-            if fromScheduled { scheduledLaunchCount = max(0, scheduledLaunchCount - 1) }
             guard !finished, !paused, let session, index < allChunks.count else { lock.unlock(); return }
             let chunk = allChunks[index]
             guard !chunk.completed else { lock.unlock(); return }
@@ -810,7 +849,7 @@ private extension ParallelDownload {
             if let expectedGeneration, expectedGeneration != generation { lock.unlock(); return }
             guard !finished, !paused else { lock.unlock(); return }
             guard ConnectionPool.shared.tryAcquire() else {
-                if !pendingIndices.contains(index) { pendingIndices.insert(index, at: 0) }
+                if !isRacer, !pendingIndices.contains(index) { pendingIndices.insert(index, at: 0) }
                 lock.unlock()
                 return
             }
@@ -818,18 +857,20 @@ private extension ParallelDownload {
             let task = session.dataTask(with: request)
             taskToChunkIndex[task.taskIdentifier] = index
             taskRequestedRange[task.taskIdentifier] = (reqStart, reqEnd)
+            taskCursor[task.taskIdentifier] = reqStart
+            if isRacer { taskIsRacer.insert(task.taskIdentifier) }
             tasks[task.taskIdentifier] = task
             lock.unlock()
             task.resume()
         }
 
         private func pumpPendingChunks() {
-            var toLaunch: [Int] = []
+            var toLaunch: [(index: Int, isRacer: Bool)] = []
             var gen = 0
             lock.lock()
             guard !finished, !paused else { lock.unlock(); return }
             if !probeAccepted && !fallbackSingleStream {
-                if let zeroPos = pendingIndices.firstIndex(of: 0), tasks.isEmpty, scheduledLaunchCount == 0 {
+                if let zeroPos = pendingIndices.firstIndex(of: 0), tasks.isEmpty {
                     pendingIndices.remove(at: zeroPos)
                     gen = generation
                     lock.unlock()
@@ -839,37 +880,51 @@ private extension ParallelDownload {
                 lock.unlock()
                 return
             }
-            let inFlight = tasks.count + scheduledLaunchCount
-            if pendingIndices.isEmpty, !fallbackSingleStream, inFlight < maxConcurrency {
+            if pendingIndices.isEmpty, !fallbackSingleStream, tasks.count < maxConcurrency {
                 stealWorkLocked()
             }
-            while !finished, !paused, (tasks.count + scheduledLaunchCount + toLaunch.count) < maxConcurrency, !pendingIndices.isEmpty {
+            while !finished, !paused, (tasks.count + toLaunch.count) < maxConcurrency, !pendingIndices.isEmpty {
                 let next = pendingIndices.removeFirst()
                 if next < allChunks.count, !allChunks[next].completed {
-                    toLaunch.append(next)
+                    toLaunch.append((next, false))
                 }
             }
-            if toLaunch.count > 1 {
-                scheduledLaunchCount += (toLaunch.count - 1)
+            // Tail-racing: if nothing left is splittable and we have an idle slot, race the slowest tail chunk.
+            if toLaunch.isEmpty, pendingIndices.isEmpty, !fallbackSingleStream, tasks.count < maxConcurrency,
+               let raceIdx = findRaceCandidateLocked() {
+                toLaunch.append((raceIdx, true))
             }
-            usedConnections = max(usedConnections, tasks.count + scheduledLaunchCount + (toLaunch.isEmpty ? 0 : 1))
+            usedConnections = max(usedConnections, tasks.count + toLaunch.count)
             gen = generation
             lock.unlock()
 
-            for (offset, index) in toLaunch.enumerated() {
-                if offset == 0 {
-                    launchChunk(index: index, rangeHeader: !fallbackSingleStream, expectedGeneration: gen)
-                } else {
-                    let delay = Double(offset) * 0.1
-                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [weak self] in
-                        self?.launchChunk(index: index, rangeHeader: true, expectedGeneration: gen, fromScheduled: true)
-                    }
-                }
+            // Immediate fan-out once probe is accepted (no artificial stagger).
+            for item in toLaunch {
+                launchChunk(index: item.index, rangeHeader: !fallbackSingleStream, expectedGeneration: gen, isRacer: item.isRacer)
             }
         }
 
+        /// Finds an active chunk with > 64 KB remaining that does not already have a racer.
+        private func findRaceCandidateLocked() -> Int? {
+            var counts: [Int: Int] = [:]
+            for (_, idx) in taskToChunkIndex { counts[idx, default: 0] += 1 }
+            var bestIdx: Int?
+            var bestRemaining: Int64 = Self.minRaceRemainingBytes
+            for (taskID, chunkIdx) in taskToChunkIndex {
+                guard activeResponseReceived.contains(taskID),
+                      counts[chunkIdx] == 1,
+                      chunkIdx < allChunks.count else { continue }
+                let rem = allChunks[chunkIdx].remaining
+                if rem > bestRemaining {
+                    bestRemaining = rem
+                    bestIdx = chunkIdx
+                }
+            }
+            return bestIdx
+        }
+
         /// IDM-style dynamic work-stealing: when a connection becomes idle and
-        /// another active chunk still has > 2 MB unread, split its remaining range in half.
+        /// another active chunk still has > 2 MB unread, split its remaining range at a 4 KiB-aligned midpoint.
         private func stealWorkLocked() {
             var bestIndex: Int?
             var bestRemaining: Int64 = Self.minStealRemainingBytes
@@ -886,12 +941,14 @@ private extension ParallelDownload {
             let currentPos = donor.start + donor.written
             let half = donor.remaining / 2
             guard half >= 512 * 1024 else { return }
-            let newDonorEnd = currentPos + half - 1
-            let thiefStart = newDonorEnd + 1
+            let rawSplit = currentPos + half
+            let thiefStart = (rawSplit + Self.splitAlign - 1) & ~(Self.splitAlign - 1)
+            let newDonorEnd = thiefStart - 1
             let thiefEnd = donor.end
-            guard thiefStart <= thiefEnd else { return }
+            guard newDonorEnd > currentPos, thiefStart <= thiefEnd else { return }
 
             allChunks[donorIdx].end = newDonorEnd
+            allChunks[donorIdx].wasTrimmed = true
             let newChunk = Chunk(index: allChunks.count, start: thiefStart, end: thiefEnd)
             allChunks.append(newChunk)
             pendingIndices.append(newChunk.index)
@@ -1003,6 +1060,9 @@ private extension ParallelDownload {
             lock.unlock()
 
             if didStepDown {
+                if let host = url.host()?.lowercased() {
+                    HostLimits.shared.record(host: host, limit: cap)
+                }
                 ParallelDownload.log.notice("Rate limited (HTTP \(statusCode)) on \(self.filename, privacy: .public); stepping down to \(cap)x")
             }
             requeueChunkWithBackoff(chunkIndex: chunkIndex, retryAfter: retryAfter ?? 1.5, reason: "HTTP \(statusCode)")
@@ -1020,12 +1080,13 @@ private extension ParallelDownload {
             pendingIndices.removeAll()
             taskToChunkIndex.removeAll()
             taskRequestedRange.removeAll()
+            taskCursor.removeAll()
+            taskIsRacer.removeAll()
             activeResponseReceived.removeAll()
             let existing = Array(tasks.values)
             let slotsToRelease = heldPoolSlots
             heldPoolSlots = 0
             tasks.removeAll()
-            scheduledLaunchCount = 0
             generation += 1
             let gen = generation
             lock.unlock()
@@ -1062,9 +1123,10 @@ private extension ParallelDownload {
             tasks.removeAll()
             taskToChunkIndex.removeAll()
             taskRequestedRange.removeAll()
+            taskCursor.removeAll()
+            taskIsRacer.removeAll()
             activeResponseReceived.removeAll()
             pendingIndices.removeAll()
-            scheduledLaunchCount = 0
             lock.unlock()
 
             ConnectionPool.shared.unregisterWaiter(id: ObjectIdentifier(self))
@@ -1131,10 +1193,14 @@ private extension ParallelDownload {
                 }
                 taskToChunkIndex.removeValue(forKey: dataTask.taskIdentifier)
                 taskRequestedRange.removeValue(forKey: dataTask.taskIdentifier)
+                taskCursor.removeValue(forKey: dataTask.taskIdentifier)
+                let wasRacer = taskIsRacer.remove(dataTask.taskIdentifier) != nil
                 activeResponseReceived.remove(dataTask.taskIdentifier)
                 lock.unlock()
                 if releaseSlot { ConnectionPool.shared.release() }
-                stepDownConcurrencyAndRequeue(chunkIndex: chunkIndex, retryAfter: retryAfterSeconds(from: http), statusCode: http.statusCode)
+                if !wasRacer {
+                    stepDownConcurrencyAndRequeue(chunkIndex: chunkIndex, retryAfter: retryAfterSeconds(from: http), statusCode: http.statusCode)
+                }
                 return
             }
 
@@ -1144,7 +1210,7 @@ private extension ParallelDownload {
                     finish(.failure(DownloadRequest.failure(http) ?? URLError(.badServerResponse)))
                     return
                 }
-                if http.expectedContentLength > 0, http.expectedContentLength != totalBytes {
+                if http.expectedContentLength >= 0, http.expectedContentLength != totalBytes {
                     completionHandler(.cancel)
                     finish(.failure(URLError(.badServerResponse)))
                     return
@@ -1174,6 +1240,11 @@ private extension ParallelDownload {
                     completionHandler(.allow)
                     pumpPendingChunks()
                 } else if http.statusCode == 200 {
+                    if http.expectedContentLength >= 0, http.expectedContentLength != totalBytes {
+                        completionHandler(.cancel)
+                        finish(.failure(URLError(.badServerResponse)))
+                        return
+                    }
                     ParallelDownload.log.notice("Server returned 200 instead of 206; continuing single-stream for \(self.filename, privacy: .public)")
                     lock.lock()
                     fallbackSingleStream = true
@@ -1181,6 +1252,7 @@ private extension ParallelDownload {
                     usedConnections = 1
                     totalWritten = 0
                     allChunks = [Chunk(index: 0, start: 0, end: totalBytes - 1)]
+                    taskCursor[dataTask.taskIdentifier] = 0
                     pendingIndices.removeAll()
                     activeResponseReceived.insert(dataTask.taskIdentifier)
                     lock.unlock()
@@ -1219,15 +1291,27 @@ private extension ParallelDownload {
             }
             let chunk = allChunks[chunkIndex]
             let writeFD = fd
-            let offset = chunk.start + chunk.written
-            let maxAllowed = chunk.remaining
+            let offset = taskCursor[dataTask.taskIdentifier] ?? (chunk.start + chunk.written)
+            let maxAllowed = max(0, chunk.end - offset + 1)
+            let isFallback = fallbackSingleStream
+            let wasTrimmed = chunk.wasTrimmed
             let gen = generation
             lock.unlock()
 
-            // If work-stealing shrank this chunk's `end` and we already reached it, cancel the extra tail.
-            guard maxAllowed > 0 else {
+            if maxAllowed == 0 {
                 ioLock.unlock()
-                dataTask.cancel()
+                if isFallback || !wasTrimmed {
+                    // Server sent more bytes than expected for an untrimmed chunk or fallback stream.
+                    finish(.failure(URLError(.badServerResponse)))
+                } else {
+                    dataTask.cancel()
+                }
+                return
+            }
+
+            if Int64(data.count) > maxAllowed, (isFallback || !wasTrimmed) {
+                ioLock.unlock()
+                finish(.failure(URLError(.badServerResponse)))
                 return
             }
 
@@ -1259,6 +1343,7 @@ private extension ParallelDownload {
                 return
             }
 
+            var partnersToCancel: [URLSessionDataTask] = []
             lock.lock()
             guard !finished, !paused, generation == gen,
                   taskToChunkIndex[dataTask.taskIdentifier] == chunkIndex,
@@ -1267,9 +1352,13 @@ private extension ParallelDownload {
                 ioLock.unlock()
                 return
             }
-            allChunks[chunkIndex].written += bytesToWrite
+            let newCursor = offset + bytesToWrite
+            taskCursor[dataTask.taskIdentifier] = newCursor
+            let newWritten = max(allChunks[chunkIndex].written, newCursor - allChunks[chunkIndex].start)
+            let delta = newWritten - allChunks[chunkIndex].written
+            allChunks[chunkIndex].written = newWritten
             allChunks[chunkIndex].retries = 0
-            totalWritten += bytesToWrite
+            totalWritten += delta
             let written = totalWritten
             let active = fallbackSingleStream ? 1 : maxConcurrency
             let now = CFAbsoluteTimeGetCurrent()
@@ -1281,9 +1370,15 @@ private extension ParallelDownload {
                 writeCheckpointLocked()
             }
             let chunkCompleted = allChunks[chunkIndex].completed
+            if chunkCompleted {
+                for (tid, idx) in taskToChunkIndex where idx == chunkIndex && tid != dataTask.taskIdentifier {
+                    if let partner = tasks[tid] { partnersToCancel.append(partner) }
+                }
+            }
             lock.unlock()
             ioLock.unlock()
 
+            for partner in partnersToCancel { partner.cancel() }
             if shouldReport {
                 onProgress(min(written, totalBytes), active, segments)
             }
@@ -1298,6 +1393,8 @@ private extension ParallelDownload {
             let isPaused = paused
             let chunkIndex = taskToChunkIndex.removeValue(forKey: task.taskIdentifier)
             taskRequestedRange.removeValue(forKey: task.taskIdentifier)
+            taskCursor.removeValue(forKey: task.taskIdentifier)
+            let wasRacer = taskIsRacer.remove(task.taskIdentifier) != nil
             activeResponseReceived.remove(task.taskIdentifier)
             let wasTracked = tasks.removeValue(forKey: task.taskIdentifier) != nil
             var releaseSlot = false
@@ -1306,6 +1403,7 @@ private extension ParallelDownload {
                 releaseSlot = true
             }
             let chunkDone = chunkIndex.map { $0 < allChunks.count && allChunks[$0].completed } ?? false
+            let otherActiveOnChunk = chunkIndex.map { idx in taskToChunkIndex.values.contains(idx) } ?? false
             let allDone = allChunks.allSatisfy(\.completed) && pendingIndices.isEmpty && tasks.isEmpty
             let used = usedConnections
             lock.unlock()
@@ -1315,7 +1413,7 @@ private extension ParallelDownload {
 
             if let error {
                 if (error as NSError).code == NSURLErrorCancelled {
-                    // Work-stealing cancels a donor task once it reaches its shrunk `end`.
+                    // Work-stealing or tail-racing cancels a partner task once the chunk completes.
                     if chunkDone {
                         if allDone {
                             finish(.success(used))
@@ -1325,16 +1423,29 @@ private extension ParallelDownload {
                     }
                     return
                 }
+                // If a partner task is still actively downloading this chunk, let it finish.
+                if otherActiveOnChunk {
+                    pumpPendingChunks()
+                    return
+                }
                 if let chunkIndex, isTransientError(error) {
                     requeueChunkWithBackoff(chunkIndex: chunkIndex, retryAfter: nil, reason: error.localizedDescription)
+                    return
+                }
+                if wasRacer {
+                    pumpPendingChunks()
                     return
                 }
                 finish(.failure(error))
                 return
             }
 
-            // Strict integrity check: if the server closed the stream early, retry the chunk from `start + written`.
+            // Strict integrity check: if the server closed the stream early and no partner is active, retry.
             if let chunkIndex, !chunkDone {
+                if otherActiveOnChunk {
+                    pumpPendingChunks()
+                    return
+                }
                 requeueChunkWithBackoff(chunkIndex: chunkIndex, retryAfter: nil, reason: "short read")
                 return
             }
