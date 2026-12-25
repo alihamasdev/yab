@@ -99,6 +99,10 @@ struct DevelopersPage: View {
                 .settingsAnchor("dev-claude")
             agent("codex", pieces.codex)
                 .settingsAnchor("dev-codex")
+            agent("cursor", pieces.cursor)
+                .settingsAnchor("dev-cursor")
+            agent("antigravity", pieces.antigravity)
+                .settingsAnchor("dev-antigravity")
             SettingsRow("Other MCP clients", detail: "Paste this configuration into your MCP client's settings.") {
                 Button("Copy Config") {
                     NSPasteboard.general.clearContents()
@@ -180,39 +184,64 @@ struct DevelopersPage: View {
 
     @ViewBuilder private func agent(_ cli: String, _ state: AgentSetup.Pieces.Agent) -> some View {
         // The tool's own name: this page is about its skill and tools.
-        let name = AgentSetupModel.tool(cli)
-        let path = tilde(cli == "codex" ? AgentSetup.codexConfig : AgentSetup.claudeSkill.deletingLastPathComponent())
+        let name: String = switch cli {
+        case "cursor": "Cursor"
+        case "antigravity": "Antigravity"
+        default: AgentSetupModel.tool(cli)
+        }
+        let path = tilde(configURL(for: cli))
         let add = { run(cli) { found in
-            if cli == "codex" { return found.codex == nil ? "Codex isn\u{2019}t installed." : AgentSetup.addCodex() }
-            guard let binary = found.claude else { return "Claude Code isn't installed." }
-            let localSetup = LocalAgentSetupPermit.userSetupClaude(binary: binary)
-            defer { localSetup.revoke() }
-            return await AgentSetup.addClaude(found, localSetup: localSetup)
+            switch cli {
+            case "codex":
+                return found.codex == nil ? "Codex isn\u{2019}t installed." : AgentSetup.addCodex()
+            case "cursor":
+                return AgentSetup.hasClient("cursor", found: found) ? AgentSetup.addCursor() : "Cursor isn\u{2019}t installed."
+            case "antigravity":
+                return AgentSetup.hasClient("antigravity", found: found) ? AgentSetup.addAntigravity() : "Antigravity isn\u{2019}t installed."
+            default:
+                guard let binary = found.claude else { return "Claude Code isn't installed." }
+                let localSetup = LocalAgentSetupPermit.userSetupClaude(binary: binary)
+                defer { localSetup.revoke() }
+                return await AgentSetup.addClaude(found, localSetup: localSetup)
+            }
         } }
-        switch state {
-        case .ours:
-            Placed(title: name, path: path) { EmptyView() }
+        HStack(alignment: .center, spacing: 10) {
+            AgentMark(cli: cli, side: 20)
+            switch state {
+            case .ours:
+                Placed(title: name, path: path) { EmptyView() }
+                    .contextMenu { remove(cli) }
+            case .stale:
+                Placed(title: name, path: path, note: "Added by an older Yab.") {
+                    Button("Update") { add() }.settingsButton(.primary).disabled(working != nil)
+                }
                 .contextMenu { remove(cli) }
-        case .stale:
-            Placed(title: name, path: path, note: "Added by an older Yab.") {
-                Button("Update") { add() }.settingsButton(.primary).disabled(working != nil)
-            }
-            .contextMenu { remove(cli) }
-        case .otherCopy:
-            Placed(title: name, path: path, note: "Set up for another copy of Yab.") {
-                Button("Use This Copy") { add() }.settingsButton(.primary).disabled(working != nil || !AgentSetup.mayInstall)
-            }
-            .contextMenu { remove(cli) }
-        case .missing:
-            if setup.ready, !setup.installed(cli) {
-                SettingsRow(name, detail: "Not on this Mac.") { EmptyView() }
-            } else {
-                SettingsRow(name, detail: "Yab's skill and tools are not installed.") {
-                    if AgentSetup.mayInstall {
-                        Button(SettingsWords.text("Add")) { add() }.settingsButton(.primary).disabled(working != nil || !setup.ready)
+            case .otherCopy:
+                Placed(title: name, path: path, note: "Set up for another copy of Yab.") {
+                    Button("Use This Copy") { add() }.settingsButton(.primary).disabled(working != nil || !AgentSetup.mayInstall)
+                }
+                .contextMenu { remove(cli) }
+            case .missing:
+                if setup.ready, !AgentSetup.hasClient(cli, found: setup.found) {
+                    SettingsRow(name, detail: "Not on this Mac.") { EmptyView() }
+                } else {
+                    SettingsRow(name, detail: "Yab's skill and tools are not installed.") {
+                        if AgentSetup.mayInstall {
+                            Button(SettingsWords.text("Add")) { add() }.settingsButton(.primary).disabled(working != nil || !setup.ready)
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private func configURL(for piece: String) -> URL {
+        switch piece {
+        case "claude": AgentSetup.claudeSkill.deletingLastPathComponent()
+        case "codex": AgentSetup.codexConfig
+        case "cursor": AgentSetup.cursorConfig
+        case "antigravity": AgentSetup.antigravityConfig
+        default: AgentSetup.shim
         }
     }
 
@@ -227,12 +256,7 @@ struct DevelopersPage: View {
     /// Takes back only what Yab put there, marked as its own.
     @ViewBuilder private func remove(_ piece: String) -> some View {
         Button("Show in Finder") {
-            let url: URL = switch piece {
-            case "claude": AgentSetup.claudeSkill.deletingLastPathComponent()
-            case "codex": AgentSetup.codexConfig
-            default: AgentSetup.shim
-            }
-            NSWorkspace.shared.activateFileViewerSelecting([url])
+            NSWorkspace.shared.activateFileViewerSelecting([configURL(for: piece)])
         }
         Button(SettingsWords.text("Remove")) {
             run(piece) { found in

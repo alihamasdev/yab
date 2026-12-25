@@ -403,7 +403,7 @@ enum NativeActions {
         "experimental-requests", "experimental-menu-commands", "agents-row", "site-search", "quick-action:new-document", "quick-action:new-meeting",
         "reachable", "bring-in", "engine-default", "bring-tabs", "import-firefox", "import-bookmarks-file", "import-history-file", "other-history",
         "import-extensions", "agents-ask-sound", "dev-agents-allowed", "agents-claude", "agents-codex", "agents-cursor", "agents-details",
-        "dev-measure", "dev-servers", "dev-command", "dev-claude", "dev-codex", "dev-mcp", "agents-skills", "agents-model-tasks",
+        "dev-measure", "dev-servers", "dev-command", "dev-claude", "dev-codex", "dev-cursor", "dev-antigravity", "dev-mcp", "agents-skills", "agents-model-tasks",
         "agents-model-commands", "agents-model-drafts", "agents-model-field", "models-add", "models-mac", "models-lists", "memory-notes",
         "memory-finder", "skills-new", "skills-yours", "skills-built-in", "space-dots", "reading-mode", "site-notifications",
         "reader-customize", "reader-colors", "browser-look", "page-kept", "field-fallbacks", "field-sections", "frequent-reach", "pins", "boosts",

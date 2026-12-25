@@ -78,10 +78,14 @@ enum AgentSetup {
     static var shim: URL { home.appendingPathComponent(".local/bin/\(command)") }
     static var claudeSkill: URL { home.appendingPathComponent(".claude/skills/\(skill)/SKILL.md") }
     static var claudeConfig: URL { home.appendingPathComponent(".claude.json") }
-    /// Codex reads skills from here, shared with other agents that follow
-    /// the same convention.
+    /// Codex and Cursor both read skills from here, shared with other agents
+    /// that follow the same convention, so Yab never duplicates the skill.
     static var codexSkill: URL { home.appendingPathComponent(".agents/skills/\(skill)/SKILL.md") }
     static var codexConfig: URL { home.appendingPathComponent(".codex/config.toml") }
+    static var cursorSkill: URL { codexSkill }
+    static var cursorConfig: URL { home.appendingPathComponent(".cursor/mcp.json") }
+    static var antigravitySkill: URL { home.appendingPathComponent(".gemini/config/skills/\(skill)/SKILL.md") }
+    static var antigravityConfig: URL { home.appendingPathComponent(".gemini/config/mcp_config.json") }
 
     private static let mark = "# Put here by yab › Settings › Agents; remove it there."
 
@@ -108,7 +112,7 @@ enum AgentSetup {
         let toml = ((try? String(contentsOf: codexConfig, encoding: .utf8)) ?? "").components(separatedBy: "\n")
         status.codex = FileManager.default.fileExists(atPath: codexSkill.path)
             && section(in: toml).map { toml[$0].contains { $0.contains("\"\(executable)\"") } } == true
-        status.stale = [claudeSkill, codexSkill].contains { url in
+        status.stale = [claudeSkill, codexSkill, antigravitySkill].contains { url in
             guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
             return text != skillText + "\n"
         }
@@ -126,6 +130,8 @@ enum AgentSetup {
         var pathLine = false
         var claude = Agent.missing
         var codex = Agent.missing
+        var cursor = Agent.missing
+        var antigravity = Agent.missing
     }
 
     static func pieces() -> Pieces {
@@ -140,18 +146,48 @@ enum AgentSetup {
             guard let text = try? String(contentsOf: url, encoding: .utf8) else { return (false, false) }
             return (true, text != skillText + "\n")
         }
-        // Claude Code's tools: this binary, another yab's, or none.
-        let claudeCommand = ((readJSON(claudeConfig)?["mcpServers"] as? [String: Any])?[server] as? [String: Any])?["command"] as? String
-        let claudeSkill = skill(Self.claudeSkill)
-        if claudeCommand == executable, claudeSkill.there { pieces.claude = claudeSkill.stale ? .stale : .ours }
-        else if let claudeCommand, ours(claudeCommand) { pieces.claude = .otherCopy }
+        func jsonAgent(config: URL, skillURL: URL) -> Pieces.Agent {
+            let cmd = ((readJSON(config)?["mcpServers"] as? [String: Any])?[server] as? [String: Any])?["command"] as? String
+            let file = skill(skillURL)
+            if cmd == executable, file.there { return file.stale ? .stale : .ours }
+            if let cmd, ours(cmd) { return .otherCopy }
+            return .missing
+        }
+        pieces.claude = jsonAgent(config: claudeConfig, skillURL: claudeSkill)
         let toml = ((try? String(contentsOf: codexConfig, encoding: .utf8)) ?? "").components(separatedBy: "\n")
         let codexSkill = skill(Self.codexSkill)
         if let table = section(in: toml) {
             if toml[table].contains(where: { $0.contains("\"\(executable)\"") }), codexSkill.there { pieces.codex = codexSkill.stale ? .stale : .ours }
             else if toml[table].contains(where: ours) { pieces.codex = .otherCopy }
         }
+        pieces.cursor = jsonAgent(config: cursorConfig, skillURL: cursorSkill)
+        pieces.antigravity = jsonAgent(config: antigravityConfig, skillURL: antigravitySkill)
         return pieces
+    }
+
+    /// Whether a tool in Settings › Developers is on this Mac: its CLI, its
+    /// app bundle, or its global config folder.
+    static func hasClient(_ id: String, found: Shell.Found?) -> Bool {
+        let fm = FileManager.default
+        let realMac = home.standardizedFileURL.path == URL(fileURLWithPath: realHome).standardizedFileURL.path
+        switch id {
+        case "claude":
+            return found?.claude != nil
+        case "codex":
+            return found?.codex != nil
+        case "cursor":
+            if found?.cursor != nil { return true }
+            if fm.fileExists(atPath: home.appendingPathComponent(".cursor").path) { return true }
+            if fm.fileExists(atPath: home.appendingPathComponent("Applications/Cursor.app").path) { return true }
+            return realMac && fm.fileExists(atPath: "/Applications/Cursor.app")
+        case "antigravity":
+            if found?.gemini != nil { return true }
+            if fm.fileExists(atPath: home.appendingPathComponent(".gemini/config").path) { return true }
+            if fm.fileExists(atPath: home.appendingPathComponent("Applications/Antigravity.app").path) { return true }
+            return realMac && fm.fileExists(atPath: "/Applications/Antigravity.app")
+        default:
+            return false
+        }
     }
 
     /// `pieces()` off the main thread, for the same reason as `read()`.
@@ -374,6 +410,7 @@ enum AgentSetup {
         guard now.stale else { return }
         if now.claude || FileManager.default.fileExists(atPath: claudeSkill.path) { _ = writeSkill(claudeSkill) }
         if now.codex || FileManager.default.fileExists(atPath: codexSkill.path) { _ = writeSkill(codexSkill) }
+        if FileManager.default.fileExists(atPath: antigravitySkill.path) { _ = writeSkill(antigravitySkill) }
     }
 
     // MARK: - Claude Code
@@ -466,11 +503,90 @@ enum AgentSetup {
     }
 
     static func removeCodex() {
-        removeSkill(codexSkill)
+        if !hasJSONServer(at: cursorConfig) { removeSkill(codexSkill) }
         guard var lines = (try? String(contentsOf: codexConfig, encoding: .utf8))?.components(separatedBy: "\n"),
               let range = section(in: lines) else { return }
         lines.removeSubrange(range)
         _ = writeLines(lines, codexConfig)
+    }
+
+    // MARK: - Cursor and Antigravity
+
+    /// Cursor shares `~/.agents/skills/` with Codex so the skill is never
+    /// duplicated; only its MCP server entry lives in `~/.cursor/mcp.json`.
+    static func addCursor() -> String? {
+        addJSONServer(at: cursorConfig, skillURL: cursorSkill)
+    }
+
+    static func removeCursor() {
+        removeJSONServer(at: cursorConfig, skillURL: cursorSkill, keepSkill: hasCodexServer())
+    }
+
+    /// Antigravity's global skill (`~/.gemini/config/skills/`) and global MCP
+    /// config (`~/.gemini/config/mcp_config.json`), shared by its CLI and app.
+    static func addAntigravity() -> String? {
+        addJSONServer(at: antigravityConfig, skillURL: antigravitySkill)
+    }
+
+    static func removeAntigravity() {
+        removeJSONServer(at: antigravityConfig, skillURL: antigravitySkill, keepSkill: false)
+    }
+
+    private static func hasCodexServer() -> Bool {
+        let lines = ((try? String(contentsOf: codexConfig, encoding: .utf8)) ?? "").components(separatedBy: "\n")
+        return section(in: lines) != nil
+    }
+
+    private static func hasJSONServer(at configURL: URL) -> Bool {
+        ((readJSON(configURL)?["mcpServers"] as? [String: Any])?[server] as? [String: Any]) != nil
+    }
+
+    private static func addJSONServer(at configURL: URL, skillURL: URL) -> String? {
+        guard mayInstall else { return notInstalled }
+        let current = try? String(contentsOf: skillURL, encoding: .utf8)
+        if current != skillText + "\n", let trouble = writeSkill(skillURL) { return trouble }
+        retireSkills()
+        var root: [String: Any]
+        if FileManager.default.fileExists(atPath: configURL.path) {
+            guard let parsed = readJSON(configURL) else {
+                return "\(configURL.lastPathComponent) isn't valid JSON; Yab left it untouched."
+            }
+            root = parsed
+        } else {
+            root = [:]
+        }
+        var servers = root["mcpServers"] as? [String: Any] ?? [:]
+        for name in retired.servers {
+            if let existing = servers[name] as? [String: Any],
+               let cmd = existing["command"] as? String, ours(cmd) {
+                servers.removeValue(forKey: name)
+            }
+        }
+        servers[server] = ["command": executable, "args": ["mcp"]]
+        root["mcpServers"] = servers
+        return writeJSON(root, configURL)
+    }
+
+    private static func removeJSONServer(at configURL: URL, skillURL: URL, keepSkill: Bool) {
+        if !keepSkill { removeSkill(skillURL) }
+        guard var root = readJSON(configURL),
+              var servers = root["mcpServers"] as? [String: Any],
+              servers.removeValue(forKey: server) != nil else { return }
+        root["mcpServers"] = servers
+        _ = writeJSON(root, configURL)
+    }
+
+    private static func writeJSON(_ object: [String: Any], _ url: URL) -> String? {
+        do {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let data = try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+            var text = String(decoding: data, as: UTF8.self)
+            if !text.hasSuffix("\n") { text += "\n" }
+            try text.write(to: url, atomically: true, encoding: .utf8)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 
     /// Our table's lines: its header, and everything up to the next table
@@ -585,7 +701,14 @@ enum AgentSetup {
             await removeClaude(found, disconnect: disconnects?["claude"])
         }
         if wanted("codex") { commit("codex") { removeCodex() } }
-        if wanted("cursor") { commit("cursor") { Store.settings.removeObject(forKey: CursorRunner.connectionKey) } }
+        if wanted("cursor") {
+            if let disconnects {
+                if let d = disconnects["cursor"] { d.commit { Store.settings.removeObject(forKey: CursorRunner.connectionKey) } }
+            } else {
+                removeCursor()
+            }
+        }
+        if wanted("antigravity") { removeAntigravity() }
         if wanted("command") {
             ProviderLaunchPermit.atomic {
                 guard disconnects == nil || (disconnects?.isEmpty == false && disconnects?.values.allSatisfy({ $0.valid }) == true) else { return }
