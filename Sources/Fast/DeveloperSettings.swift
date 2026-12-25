@@ -260,7 +260,11 @@ struct DevelopersPage: View {
         }
         Button(SettingsWords.text("Remove")) {
             run(piece) { found in
-                await AgentSetup.remove(found, only: [piece])
+                switch piece {
+                case "cursor": AgentSetup.removeCursor()
+                case "antigravity": AgentSetup.removeAntigravity()
+                default: await AgentSetup.remove(found, only: [piece])
+                }
                 return nil
             }
         }

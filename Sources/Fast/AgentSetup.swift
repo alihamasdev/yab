@@ -702,11 +702,8 @@ enum AgentSetup {
         }
         if wanted("codex") { commit("codex") { removeCodex() } }
         if wanted("cursor") {
-            if let disconnects {
-                if let d = disconnects["cursor"] { d.commit { Store.settings.removeObject(forKey: CursorRunner.connectionKey) } }
-            } else {
-                removeCursor()
-            }
+            commit("cursor") { Store.settings.removeObject(forKey: CursorRunner.connectionKey) }
+            if disconnects == nil { removeCursor() }
         }
         if wanted("antigravity") { removeAntigravity() }
         if wanted("command") {
