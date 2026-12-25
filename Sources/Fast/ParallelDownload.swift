@@ -589,6 +589,7 @@ private extension ParallelDownload {
         private var paused = false
         private var generation: Int = 0
         private var probeAccepted = false
+        private var tailRacingAllowed = true
         private var fallbackSingleStream = false
         private var lastProgressReport: CFAbsoluteTime = 0
         private var lastCheckpointSave: CFAbsoluteTime = 0
@@ -890,8 +891,8 @@ private extension ParallelDownload {
                 }
             }
             // Tail-racing: if nothing left is splittable and we have an idle slot, race the slowest tail chunk.
-            if toLaunch.isEmpty, pendingIndices.isEmpty, !fallbackSingleStream, tasks.count < maxConcurrency,
-               let raceIdx = findRaceCandidateLocked() {
+            if toLaunch.isEmpty, pendingIndices.isEmpty, !fallbackSingleStream, tailRacingAllowed,
+               tasks.count < maxConcurrency, let raceIdx = findRaceCandidateLocked() {
                 toLaunch.append((raceIdx, true))
             }
             usedConnections = max(usedConnections, tasks.count + toLaunch.count)
@@ -1036,12 +1037,13 @@ private extension ParallelDownload {
             }
         }
 
-        private func stepDownConcurrencyAndRequeue(chunkIndex: Int, retryAfter: TimeInterval?, statusCode: Int) {
+        private func stepDownConcurrencyOnly(statusCode: Int) {
             let now = CFAbsoluteTimeGetCurrent()
             var didStepDown = false
             var cap = 1
             lock.lock()
             guard !finished, !paused else { lock.unlock(); return }
+            tailRacingAllowed = false
             // Debounce step-down: multiple simultaneous 429/503 responses only
             // reduce concurrency once per 2s window so we settle at the server's
             // actual limit (e.g. 4x or 6x) instead of collapsing straight to 1x.
@@ -1065,6 +1067,10 @@ private extension ParallelDownload {
                 }
                 ParallelDownload.log.notice("Rate limited (HTTP \(statusCode)) on \(self.filename, privacy: .public); stepping down to \(cap)x")
             }
+        }
+
+        private func stepDownConcurrencyAndRequeue(chunkIndex: Int, retryAfter: TimeInterval?, statusCode: Int) {
+            stepDownConcurrencyOnly(statusCode: statusCode)
             requeueChunkWithBackoff(chunkIndex: chunkIndex, retryAfter: retryAfter ?? 1.5, reason: "HTTP \(statusCode)")
         }
 
@@ -1182,10 +1188,12 @@ private extension ParallelDownload {
                 return
             }
 
-            // Rate limit on any chunk (including Chunk 0): step down concurrency and retry with backoff.
+            // Rate limit on any chunk (including Chunk 0 and tail racers): disable tail-racing,
+            // step down concurrency, and retry primary chunks with backoff.
             if http.statusCode == 429 || http.statusCode == 503 {
                 completionHandler(.cancel)
                 var releaseSlot = false
+                var otherActive = false
                 lock.lock()
                 if tasks.removeValue(forKey: dataTask.taskIdentifier) != nil, heldPoolSlots > 0 {
                     heldPoolSlots -= 1
@@ -1196,10 +1204,15 @@ private extension ParallelDownload {
                 taskCursor.removeValue(forKey: dataTask.taskIdentifier)
                 let wasRacer = taskIsRacer.remove(dataTask.taskIdentifier) != nil
                 activeResponseReceived.remove(dataTask.taskIdentifier)
+                tailRacingAllowed = false
+                otherActive = taskToChunkIndex.values.contains(chunkIndex)
                 lock.unlock()
                 if releaseSlot { ConnectionPool.shared.release() }
-                if !wasRacer {
+                if !wasRacer || !otherActive {
                     stepDownConcurrencyAndRequeue(chunkIndex: chunkIndex, retryAfter: retryAfterSeconds(from: http), statusCode: http.statusCode)
+                } else {
+                    // Record lower host limit without requeuing while primary continues.
+                    stepDownConcurrencyOnly(statusCode: http.statusCode)
                 }
                 return
             }
@@ -1267,8 +1280,32 @@ private extension ParallelDownload {
             guard http.statusCode == 206,
                   contentRangeMatches(http.value(forHTTPHeaderField: "Content-Range"),
                                       expectedStart: expectedStart, expectedEnd: expectedEnd) else {
-                // If-Range mismatch (file changed on server) or invalid range -> clean single-stream fallback.
                 completionHandler(.cancel)
+                var racerWithPartner = false
+                var releaseSlot = false
+                lock.lock()
+                if taskIsRacer.contains(dataTask.taskIdentifier) {
+                    let otherActive = taskToChunkIndex.contains { $0.key != dataTask.taskIdentifier && $0.value == chunkIndex }
+                    if otherActive {
+                        racerWithPartner = true
+                        tailRacingAllowed = false
+                        if tasks.removeValue(forKey: dataTask.taskIdentifier) != nil, heldPoolSlots > 0 {
+                            heldPoolSlots -= 1
+                            releaseSlot = true
+                        }
+                        taskToChunkIndex.removeValue(forKey: dataTask.taskIdentifier)
+                        taskRequestedRange.removeValue(forKey: dataTask.taskIdentifier)
+                        taskCursor.removeValue(forKey: dataTask.taskIdentifier)
+                        taskIsRacer.remove(dataTask.taskIdentifier)
+                        activeResponseReceived.remove(dataTask.taskIdentifier)
+                    }
+                }
+                lock.unlock()
+                if racerWithPartner {
+                    if releaseSlot { ConnectionPool.shared.release() }
+                    return
+                }
+                // If-Range mismatch (file changed on server) or invalid range -> clean single-stream fallback.
                 startFallbackSingleStream()
                 return
             }
@@ -1425,15 +1462,16 @@ private extension ParallelDownload {
                 }
                 // If a partner task is still actively downloading this chunk, let it finish.
                 if otherActiveOnChunk {
+                    if wasRacer {
+                        lock.lock()
+                        tailRacingAllowed = false
+                        lock.unlock()
+                    }
                     pumpPendingChunks()
                     return
                 }
                 if let chunkIndex, isTransientError(error) {
                     requeueChunkWithBackoff(chunkIndex: chunkIndex, retryAfter: nil, reason: error.localizedDescription)
-                    return
-                }
-                if wasRacer {
-                    pumpPendingChunks()
                     return
                 }
                 finish(.failure(error))
